@@ -1,0 +1,54 @@
+schema = 1
+
+[module]
+id = "nespro"
+version = "0.8.1"
+version_code = 142
+kind = "target"
+language = "rust"
+lifecycle = "removable"
+canopus_abi = "2"
+description = "QuickNES NES emulator with a game library, save slots and on-screen pad (Band 10 Pro 3.101.043)"
+
+[build]
+sources = ["Cargo.toml"]
+# The verifier scans non-executable data words for values that fall inside the
+# firmware address window and rejects them unless listed here.
+#
+# 0x0c080604 — QuickNES's baked tables (the NTSC palette, audio kernels, OPLL
+# tables) are dense byte sequences, so consecutive bytes can alias such a
+# window. This one was reported as `.data+0x14` and is the four bytes
+# `04 06 08 0c` of Nes_Emu::nes_colors, i.e. three colour channels plus the
+# next entry's red — not a pointer. Reviewed as a false positive.
+#
+# The five below are the VGLite 4.0.47 flash veneers the module calls directly
+# instead of going through LVGL's image decoder (see src/vglite.rs). They are
+# recovered by static analysis of this exact firmware and are not exported by
+# the 043 target pack; the module keeps a runtime fallback if a veneer fails.
+#   vg_lite_blit_rect      0x0c187a59
+#   vg_lite_set_scissor    0x0c1876f9
+#   vg_lite_enable_scissor 0x0c187a49
+#   vg_lite_set_CLUT       0x0c187d21
+#   vg_lite_flush          0x0c1877e9
+# (vg_lite_finish is 0x0c187bb1, which the target pack already exports as
+# p67_blur_gpu_finish, so it needs no entry here.)
+#
+# The two below are the pointer half of `lv_event_get_indev` /
+# `lv_indev_get_point`, used by src/screens.rs to read a touch point out of an
+# event. This firmware raises no LVGL gesture event for module objects, so the
+# press/move/release handlers measure the swipe from these points.
+#   lv_event_get_indev   0x0c588da9
+#   lv_indev_get_point   0x0c587b51
+allowed_constants = [
+    "0x0c080604",
+    "0x0c187a59",
+    "0x0c1876f9",
+    "0x0c187a49",
+    "0x0c187d21",
+    "0x0c1877e9",
+    "0x0c588da9",
+    "0x0c587b51",
+]
+
+[targets]
+include = ["xiaomi-band-10-pro-3.101.043"]

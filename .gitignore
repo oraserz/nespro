@@ -1,0 +1,12 @@
+# Build outputs
+target/
+**/target/
+build/
+**/build/
+dist/
+**/dist/
+*.canopus
+
+# Host test captures
+hosttest/out/
+*.ppm

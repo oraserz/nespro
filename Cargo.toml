@@ -1,0 +1,30 @@
+[package]
+name = "nespro"
+version = "0.8.1"
+edition = "2021"
+authors = ["0nd9ama"]
+description = "QuickNES-based NES emulator module for Xiaomi Smart Band 10 Pro (firmware 3.101.043)"
+license = "GPL-2.0-only"
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+default = []
+# Selected by `canopus build` for the device build.
+device = []
+
+[dependencies]
+# Canopus SDK, cloned next to this project (`../canopus`).
+canopus-abi = { path = "../canopus/sdk/rust/canopus-abi" }
+canopus-runtime = { path = "../canopus/sdk/rust/canopus-runtime" }
+# Exact-target private LVGL facade + generated firmware symbol constants.
+canopus-target-private = { path = "../canopus/sdk/rust/canopus-target-private", default-features = false }
+canopus-target-generated = { path = "../canopus/sdk/rust/canopus-target-generated", default-features = false }
+
+# QuickNES is C++, so it cannot be a Rust dependency: build.rs compiles it
+# into libquicknes_device.a and `canopus build` links every extra archive found
+# under <target-dir>/<triple>/release/build/*/out/.
+
+# A standalone crate, also when it lives inside a Canopus checkout.
+[workspace]

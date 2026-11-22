@@ -1,0 +1,3 @@
+# Vendored upstream code: keep it byte-identical to the checkout so it can be
+# re-copied or diffed against upstream without whitespace noise.
+vendor/quicknes/** -text

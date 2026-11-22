@@ -1,0 +1,21 @@
+/* Minimal <cstring> for the freestanding QuickNES device build.
+ *
+ * mapper009.hpp and mapper010.hpp use std::memset; both forward to the
+ * port's <string.h>.
+ */
+#ifndef QNES_CSTRING_H
+#define QNES_CSTRING_H
+
+#include "string.h"
+
+namespace std {
+using ::memcpy;
+using ::memmove;
+using ::memset;
+using ::memcmp;
+using ::strlen;
+using ::strcmp;
+using ::strchr;
+} /* namespace std */
+
+#endif /* QNES_CSTRING_H */

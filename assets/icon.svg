@@ -1,0 +1,45 @@
+<svg width="96" height="96" viewBox="0 0 96 96" xmlns="http://www.w3.org/2000/svg">
+  <!--
+    nespro launcher icon.
+
+    The launcher slot on this firmware is 96x96 (the user unpacked the stock
+    resource pack; 117 was the v8 Manager's own icon, not the module slot).
+    A 117 px source was drawn 1:1 into that slot and clipped, which is why the
+    badge kept looking oversized no matter how the artwork was scaled.
+
+    Soft-white circular badge, transparent corners, with a 5 px margin so the
+    disc does not sit flush against the slot edge. The glyph is Teenyicons
+    "nes" unchanged (upstream https://github.com/teenyicons/teenyicons,
+    revision 6dbf86f, MIT, (c) 2020 Anja van Staden); only colour, scale and
+    the stroke weight are set here.
+
+    Stroke: the upstream file is a 15-unit box with the default 1-unit stroke,
+    i.e. 6.7 % of the glyph width. At scale 3.333 the equivalent is 3.33 px on
+    the 96 px canvas. Earlier revisions used 0.75 in this group, which is
+    2.5 px, a quarter thinner than upstream and the reason the outline read
+    as washed out.
+
+    Caps and joins stay butt/miter, as upstream: rounding them turned the
+    d-pad cross and the two face buttons into round-ended strokes, so the
+    keys stopped looking like the square keys in the source icon. The only
+    rounded corners left are the 1-unit radii written into the path itself.
+
+    The watch gets assets/launcher_icon.bin, not this file: 043's launcher
+    reads LVGL images, so `scripts/launcher_icon.py` rasterises this and
+    encodes the result as a v9 ARGB8888 header plus BGRA pixels.
+  -->
+  <defs>
+    <linearGradient id="badge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FDFCFA"/>
+      <stop offset="60%" stop-color="#FAF8F4"/>
+      <stop offset="100%" stop-color="#F6F3EF"/>
+    </linearGradient>
+  </defs>
+  <circle cx="48" cy="48" r="43" fill="url(#badge)"/>
+  <circle cx="48" cy="48" r="43" fill="none" stroke="#2B2620" stroke-opacity="0.12" stroke-width="1.2"/>
+  <g transform="translate(23 23) scale(3.3333)"
+     fill="none" stroke="#241F1B" stroke-width="1"
+     stroke-linecap="butt" stroke-linejoin="miter">
+    <path d="M3.5 7v3M2 8.5h3m6 1h1m-3 0h1m-8.5-6h12a1 1 0 011 1v6a1 1 0 01-1 1h-12a1 1 0 01-1-1v-6a1 1 0 011-1z"/>
+  </g>
+</svg>
