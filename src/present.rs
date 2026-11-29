@@ -939,21 +939,29 @@ unsafe fn draw_main(e: *mut c_void) {
         return;
     }
 
-    // Hand the GPU the work and wait for it here, on every band.
+    // Hand the GPU the work; when to wait depends on the orientation.
     //
-    // LVGL flushes a band to the panel as soon as this callback returns, and
-    // the GPU writes the layer through the non-cached alias. An asynchronous
-    // submit therefore let the panel read rows the GPU had not written yet:
-    // a horizontal tear at the band boundary, which is what "撕裂" on the
-    // device was. 0.9.3 assumed the submit would always finish before the
-    // flush; at 336x358 a band takes ~2 ms of GPU time and the flush starts
-    // immediately, so that assumption only held on the smaller portrait
-    // picture. The wait is per band, so the GPU still overlaps LVGL's
-    // bookkeeping between bands.
+    // Landscape must wait on every band: LVGL flushes a band to the panel as
+    // soon as this callback returns, the GPU writes the layer through the
+    // non-cached alias, and at 336x358 a band takes ~2 ms of GPU time, so an
+    // asynchronous submit lets the panel read rows the GPU has not written yet
+    // (the horizontal tear 0.9.7 fixed). The wait is per band, so the GPU still
+    // overlaps LVGL's bookkeeping between bands.
+    //
+    // Portrait keeps 0.8.1's pipeline: intermediate bands only submit
+    // (`vg_lite_flush`), and the band holding the picture's last row waits.
+    // The picture is smaller and not scaled, so the GPU drains before the
+    // panel flush reaches it; waiting on every band here just serialises the
+    // GPU against LVGL and makes portrait feel slower than 0.8.1.
     let last = y1 >= oy + obj_h;
     let wait_start = crate::now_ms(core::ptr::null());
-    vglite::finish();
-    GPU_PENDING.store(0, Ordering::Release);
+    if map.landscape || last {
+        vglite::finish();
+        GPU_PENDING.store(0, Ordering::Release);
+    } else {
+        vglite::flush();
+        GPU_PENDING.store(1, Ordering::Release);
+    }
     WAIT_MS_SUM.fetch_add(
         crate::now_ms(core::ptr::null()).wrapping_sub(wait_start),
         Ordering::Relaxed,
