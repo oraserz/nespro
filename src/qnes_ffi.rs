@@ -26,7 +26,7 @@ extern "C" {
     pub fn qnes_destroy(emu: *mut QnesEmu);
     pub fn qnes_load_ines(emu: *mut QnesEmu, data: *const c_uchar, size: usize) -> c_int;
     pub fn qnes_reset(emu: *mut QnesEmu);
-    pub fn qnes_run_frame(emu: *mut QnesEmu, joypad: c_int) -> c_int;
+    pub fn qnes_run_frame(emu: *mut QnesEmu, joypad: c_int, render: c_int) -> c_int;
 
     /// Serialises the emulator into `buffer`; returns the byte count or < 0.
     pub fn qnes_save_state(emu: *mut QnesEmu, buffer: *mut u8, capacity: usize) -> c_int;

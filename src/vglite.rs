@@ -163,6 +163,7 @@ pub fn set_clut(count: u32, colors: *const u32) -> i32 {
     f(count, colors)
 }
 
+#[allow(dead_code)] // the direct path lets LVGL submit; kept for the driver API
 pub fn flush() -> i32 {
     type F = extern "C" fn() -> i32;
     let f: F = unsafe { core::mem::transmute(FLUSH) };
@@ -196,11 +197,13 @@ pub fn barrier_after() {
 /// `p67_blur_cache_clean(id = 1, addr, len)`: writes the CPU's dirty lines
 /// back so the GPU (and the panel flush) can see them.
 ///
-/// The firmware switches to a whole-D-cache clean above `0x1FE0` bytes. Pass
-/// the whole range rather than chunks: the whole-cache pass walks the cache's
-/// own tags, while the per-line pass walks the *range*, which for a 120-row
-/// band is 3,840 lines of which only a few hundred are present. See
-/// [`cache_flush_invalidate`] for the measurement.
+/// **One call for the whole range, not `0x1FE0`-byte chunks.** The firmware
+/// sends anything above that size to a whole-D-cache pass, which walks the
+/// cache's own tags (a few hundred lines); the per-line path walks the *range*
+/// instead, and a 120-row band is 122,880 bytes = 3,840 lines, most of them
+/// absent from a cache this size. Chunking turned one hardware pass into many
+/// software scans and evicted QuickNES's working set: `avg_slice_ms` rose from
+/// 8 to 10 while the module's own draw cost stayed flat.
 pub unsafe fn cache_clean(addr: *const u8, len: usize) {
     type F = extern "C" fn(u32, *const u8, u32) -> i32;
     let f: F = unsafe {
@@ -215,8 +218,8 @@ pub unsafe fn cache_clean(addr: *const u8, len: usize) {
 
 /// `p67_blur_cache_invalidate(id = 1, addr, len)`: drops lines so a CPU read
 /// sees the GPU's pixels rather than a stale cached copy. Above `0x1FE0` the
-/// firmware drops the whole cache; pass the range whole (see
-/// [`cache_flush_invalidate`]).
+/// firmware drops the whole cache, so pass the range whole just like
+/// [`cache_clean`].
 ///
 /// Callers must make sure the lines are not dirty (a clean first) when the
 /// range can hold CPU writes that were not written back yet: an invalidate
@@ -231,29 +234,6 @@ pub unsafe fn cache_invalidate(addr: *const u8, len: usize) {
     barrier_before();
     unsafe { f(1, addr, len as u32) };
     barrier_after();
-}
-
-/// Write back, then drop, `[addr, addr + len)` on the layer the module is about
-/// to draw into: the CPU's dirty lines are pushed to DRAM (so a later eviction
-/// cannot land on the GPU's output, which goes through the non-cached alias and
-/// bypasses the cache) and then dropped (so the next CPU read does not return
-/// the pre-GPU content).
-///
-/// **One call for the whole range, not `0x1FE0`-byte chunks.** Both firmware
-/// entries send anything above `0x1FE0` to a whole-D-cache pass, which walks
-/// the cache's own tags (a few hundred lines); the per-line path walks the
-/// *range* instead, and a band is 122,880 bytes = 3,840 lines, most of them
-/// absent from a cache this size. Chunking turned two hardware passes into 32
-/// software scans per band — 64 per frame — and every one of them dropped the
-/// emulator's working set out of the cache: `avg_slice_ms` rose from 8 to 10
-/// while the module's own draw cost stayed flat. A whole-cache clean also
-/// writes back unrelated dirty lines, which costs nothing but a little earlier
-/// traffic.
-pub unsafe fn cache_flush_invalidate(addr: *const u8, len: usize) {
-    unsafe {
-        cache_clean(addr, len);
-        cache_invalidate(addr, len);
-    }
 }
 
 /// Whether an address is in the cached PSRAM window (`0x3C..`), where the CPU

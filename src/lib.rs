@@ -51,6 +51,7 @@
 
 extern crate alloc;
 
+mod frame_flow;
 mod game;
 mod nes_frame;
 mod present;
@@ -65,12 +66,13 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU8, Ordering};
+use frame_flow::{FrameFlow, PublishGate, FRAME_PERIOD_US};
 use nes_frame::{build_palette_lut, NES_HEIGHT, PALETTE_ENTRIES};
 use present::Frame;
 
 const MAGIC: u32 = 0x4E455350; // "NESP"
-pub(crate) const MODULE_VERSION: &[u8] = b"0.8.1";
-const BUILD_ID: &[u8] = b"nespro-0.8.1";
+pub(crate) const MODULE_VERSION: &[u8] = b"0.9.12";
+const BUILD_ID: &[u8] = b"nespro-0.9.12";
 
 /// `version` from Canopus.toml, injected by build.rs.
 const MANIFEST_VERSION: &str = env!("NESPRO_MANIFEST_VERSION");
@@ -97,7 +99,7 @@ const _: () = assert!(bytes_eq(MODULE_VERSION, MANIFEST_VERSION.as_bytes()));
 ///
 /// The pump runs on the LVGL task, so every callback steals UI time. QuickNES
 /// only exposes whole-frame stepping (a smaller unit would lose its PPU
-/// timing), so each tick that is due runs exactly one frame.
+/// timing), so a due tick runs a bounded batch and renders only its last frame.
 ///
 /// Pacing is driven by the emulated clock, not by the timer: the pump is
 /// requested at 1 ms but delivered at ~16.4 ms on this firmware (it is
@@ -105,22 +107,9 @@ const _: () = assert!(bytes_eq(MODULE_VERSION, MANIFEST_VERSION.as_bytes()));
 /// *how late* a due frame can start.
 const TIMER_PERIOD_MS: u32 = 1;
 
-/// One NTSC frame in microseconds: 1000000 * 29780 / 1789773. Using the
-/// hardware rate (not 16667 us for a flat 60 Hz) keeps the emulated clock
-/// honest over a long session; a 60.000 fps constant would run 0.17% slow.
-const FRAME_PERIOD_US: u32 = 16_639;
-
-/// Catch-up cap, in frames. If the UI task was starved or the page was paused,
-/// the schedule falls behind; replaying every missed frame would cost the UI
-/// many times FRAME_COST_MS in a row. Dropping the backlog and resyncing to
-/// "now" is what a real console does across a dropped frame, and it keeps a
-/// single callback bounded.
-const MAX_CATCHUP_FRAMES: u32 = 1;
-
-/// A gap longer than this (screen off, another module hogging the task) is
-/// treated as a stall rather than a backlog: the schedule is re-anchored
-/// instead of replaying up to MAX_CATCHUP_FRAMES.
-const STALL_RESET_MS: u32 = 500;
+/// Frame pacing lives in `frame_flow`: display rate and emulation rate are
+/// independent, ordinary lag is caught up in bounded batches, and only the
+/// newest frame in a batch is drawn. See that module for the timing contract.
 
 /// Clamp for the measured pump period, so a single long gap does not skew the
 /// reported figure.
@@ -128,12 +117,11 @@ const PERIOD_MAX_MS: u32 = 200;
 
 /// Floor between two publish passes, in milliseconds.
 ///
-/// This is *not* a frame-rate cap: the emulator is already paced to 60.1 fps by
-/// `FRAME_PERIOD_US`, and `MAX_CATCHUP_FRAMES = 1` means a tick produces at
-/// most one frame. A hard 16 ms cap used to *drop* a publish once every few
-/// frames (a 16.639 ms frame offered to a tick 15 ms after the previous
-/// publish), which showed 40 fps of a 60 fps game with a regular stutter. 8 ms
-/// only stops a pathological timer from flooding the UI task.
+/// This is *not* an emulation-rate cap: `FrameFlow` may advance several NES
+/// frames between two publishes. A hard 16 ms cap used to drop a publish once
+/// every few frames (a 16.639 ms frame offered to a tick 15 ms after the
+/// previous publish), which showed 40 fps of a 60 fps game with a regular
+/// stutter. 8 ms only stops a pathological timer from flooding the UI task.
 const PUBLISH_MIN_MS: u32 = 8;
 
 /// If the UI never consumes a queued frame, stop waiting after this long and
@@ -435,10 +423,12 @@ static SLICE_MAX_MS: AtomicU32 = AtomicU32::new(0);
 static EMU_SUM_MS: AtomicU32 = AtomicU32::new(0);
 static LAST_TICK_MS: AtomicU32 = AtomicU32::new(0);
 static LAST_PERIOD_MS: AtomicU32 = AtomicU32::new(0);
-/// When the next emulated frame is due, in microseconds on the LVGL tick
-/// clock. 0 means "not started yet" so the first tick anchors it to the
-/// present instead of replaying time from before the page opened.
-static NEXT_FRAME_US: AtomicU32 = AtomicU32::new(0);
+static FRAME_FLOW: FrameFlow = FrameFlow::new();
+static PUBLISH_GATE: PublishGate = PublishGate::new();
+static CATCHUP_BATCHES: AtomicU32 = AtomicU32::new(0);
+static SKIPPED_RENDERS: AtomicU32 = AtomicU32::new(0);
+static STALL_DROPPED_FRAMES: AtomicU32 = AtomicU32::new(0);
+static STALL_RESETS: AtomicU32 = AtomicU32::new(0);
 static PENDING_SINCE_MS: AtomicU32 = AtomicU32::new(0);
 static PERF_WRITTEN: AtomicU8 = AtomicU8::new(0);
 
@@ -621,6 +611,8 @@ unsafe fn write_perf(c: *const ContextV1) {
     } else {
         0
     };
+    let blit_x100 = x100(present::BLIT_MS_SUM.load(Ordering::Relaxed), draw_n);
+    let gpu_wait_x100 = x100(present::WAIT_MS_SUM.load(Ordering::Relaxed), draw_n);
     let errors = unsafe { qnes_ffi::qnes_error_count(game::emu()) };
     let mode = if present::mode() == present::MODE_DIRECT {
         "direct"
@@ -630,13 +622,20 @@ unsafe fn write_perf(c: *const ContextV1) {
     let text = alloc::format!(
         "ver={} core=quicknes mode={} errors={} ticks={} frames={} published={} avg_slice_ms={} max_slice_ms={} session_ms={} \
 fps={}.{} target_fps={}.{} qnes_live={} qnes_peak={} qnes_blocks={} pump_period_ms={} \
+catchup_n={} render_skip={} disp_every={} keep_speed={} stall_n={} stall_drop={} \
 pub_n={} pub_avg_x100={} disp_fps={}.{} slice_x100={} emu_x100={} \
 pub_wait_x100={} pub_scan_x100={} pub_conv_x100={} pub_pres_x100={} ui_gap_x100={} clean_calls={} \
-draw_n={} draw_blit={} draw_px={} draw_x100={} draw_fail={} clut_calls={} tgt={} tgt_inv={}\n",
+draw_n={} draw_blit={} draw_px={} draw_x100={} blit_x100={} wait_x100={} draw_fail={} clut_calls={} tgt={} tgt_inv={}\n",
         version, mode, errors, ticks, frames, published, avg, max, session,
         fps_x10 / 10, fps_x10 % 10, target_x10 / 10, target_x10 % 10,
         live, peak, blocks,
         LAST_PERIOD_MS.load(Ordering::Relaxed),
+        CATCHUP_BATCHES.load(Ordering::Relaxed),
+        SKIPPED_RENDERS.load(Ordering::Relaxed),
+        PUBLISH_GATE.every(),
+        FRAME_FLOW.keeps_speed() as u8,
+        STALL_RESETS.load(Ordering::Relaxed),
+        STALL_DROPPED_FRAMES.load(Ordering::Relaxed),
         pub_n, pub_avg_x100,
         disp_x10 / 10, disp_x10 % 10, slice_x100, emu_x100,
         wait_x100, scan_x100, conv_x100, pres_x100, gap_x100,
@@ -645,6 +644,8 @@ draw_n={} draw_blit={} draw_px={} draw_x100={} draw_fail={} clut_calls={} tgt={}
         present::DRAW_BLIT.load(Ordering::Relaxed),
         present::DRAW_PX.load(Ordering::Relaxed),
         draw_x100,
+        blit_x100,
+        gpu_wait_x100,
         present::DRAW_FAIL.load(Ordering::Relaxed),
         present::CLUT_CALLS.load(Ordering::Relaxed),
         present::TARGET_KIND.load(Ordering::Relaxed),
@@ -693,13 +694,35 @@ extern "C" fn runtime_tick(c: *const ContextV1, _timer_id: i32, _data: *mut c_vo
         return;
     }
     // The UI task may be saving or freeing the core right now. Skipping the
-    // tick costs nothing: `NEXT_FRAME_US` still holds the due time, so the
-    // frames owed are emulated on the first tick after it lets go.
+    // tick costs nothing: `FRAME_FLOW` still holds the due time, so the
+    // frames owed are emulated in a bounded batch after it lets go.
     if !core_claim() {
         return;
     }
     unsafe { tick_frames(c) };
     core_release();
+}
+
+/// Accounts one tick that emulated at least one frame. Ticks that only check
+/// the schedule are excluded, as before; catch-up batches divide by `FRAMES`.
+fn record_slice(start: u32) {
+    let slice_ms = now_ms(null()).wrapping_sub(start);
+    SLICE_SUM_MS.fetch_add(slice_ms, Ordering::Relaxed);
+    if slice_ms > SLICE_MAX_MS.load(Ordering::Relaxed) {
+        SLICE_MAX_MS.store(slice_ms, Ordering::Relaxed);
+    }
+}
+
+/// Writes back the newest rendered frame when a GPU draw or an already queued
+/// publish may read it. Frames with no consumer skip this work entirely.
+unsafe fn prepare_latest_frame(c: *const ContextV1) {
+    let prep_start = now_ms(c);
+    let (pixels, pitch) = frame_source();
+    if !pixels.is_null() {
+        unsafe { present::prepare(pixels, pitch) };
+    }
+    let prep_ms = now_ms(c).wrapping_sub(prep_start);
+    PUB_CONV_MS_SUM.fetch_add(prep_ms, Ordering::Relaxed);
 }
 
 /// One pump tick's worth of emulation, with the core already claimed.
@@ -739,70 +762,78 @@ unsafe fn tick_frames(c: *const ContextV1) {
         }
 
         // ---- frame pacing -------------------------------------------------
-        // One frame per tick made the game run at the pump rate (75 fps = 1.25x
-        // NTSC). The schedule below runs a frame only when the emulated clock
-        // says one is due, and re-anchors instead of replaying a long backlog.
-        let now_us = now_ms(c).wrapping_mul(1000);
-        let mut due = NEXT_FRAME_US.load(Ordering::Acquire);
-        if due == 0 {
-            due = now_us;
-            NEXT_FRAME_US.store(due, Ordering::Release);
+        // The display may run at 45 fps (or less), but the NES clock must not.
+        // Advance every due frame and draw only the last one in this batch.
+        let now_us = start.wrapping_mul(1000);
+        let plan = FRAME_FLOW.plan(now_us);
+        if plan.steps == 0 {
+            return;
         }
-        let behind_ms = now_us.wrapping_sub(due) / 1000;
-        if behind_ms > STALL_RESET_MS {
-            due = now_us;
+        STALL_DROPPED_FRAMES.fetch_add(plan.discarded(), Ordering::Relaxed);
+        if plan.stalled {
+            STALL_RESETS.fetch_add(1, Ordering::Relaxed);
         }
-        let mut ran = 0u32;
-        if now_us >= due {
-            // The GPU may still be reading the index buffer from the previous
-            // pass; the first thing the emulator does is overwrite it.
-            present::begin_frame();
-        }
+
         let emu_start = now_ms(c);
         let joypad = game::joypad();
-        while now_us >= due && ran < MAX_CATCHUP_FRAMES {
-            let rc = qnes_ffi::qnes_run_frame(game::emu(), joypad);
+        // Decide before emulating whether this batch completes a picture: only
+        // then does its last frame have to draw pixels. A batch that will not
+        // be shown costs nothing but a few milliseconds of emulation.
+        let picture_due = PUBLISH_GATE.peek(plan.steps);
+        let mut ran = 0u32;
+        while ran < plan.steps {
+            // QuickNES still advances CPU/PPU/APU and input with render=0;
+            // only host pixel drawing is skipped for invisible frames.
+            let render = picture_due && ran + 1 == plan.steps;
+            if render {
+                // Delay this wait until the frame that actually writes pixels.
+                // Invisible frames can run while an earlier GPU pass drains;
+                // none of them touches the shared index buffer.
+                present::begin_frame();
+            }
+            let rc = qnes_ffi::qnes_run_frame(
+                game::emu(),
+                joypad,
+                render as core::ffi::c_int,
+            );
             if rc != 0 {
                 break;
             }
             ran += 1;
-            due = due.wrapping_add(FRAME_PERIOD_US);
         }
         let emu_ms = now_ms(c).wrapping_sub(emu_start);
-        if now_us >= due {
-            due = now_us.wrapping_add(FRAME_PERIOD_US);
-        }
+        FRAME_FLOW.commit(plan, ran);
         if ran == 0 {
-            LAST_PERIOD_MS.store(period, Ordering::Relaxed);
             return;
         }
-        NEXT_FRAME_US.store(due, Ordering::Release);
         FRAMES.fetch_add(ran, Ordering::Relaxed);
-        // The save header carries this; it is the only clock the module owns.
         EMU_SUM_MS.fetch_add(emu_ms, Ordering::Relaxed);
+        if ran > 1 {
+            CATCHUP_BATCHES.fetch_add(1, Ordering::Relaxed);
+            if picture_due {
+                SKIPPED_RENDERS.fetch_add(ran - 1, Ordering::Relaxed);
+            }
+        }
+        // The picture cadence is counted in emulated frames, not ticks, so a
+        // long batch does not stretch the interval and a short one does not
+        // double-publish. `deferred` tells the gate the device is the limit.
+        let publish_now = PUBLISH_GATE.commit(ran, plan.due_frames.saturating_sub(ran));
+        if ran != plan.steps || !publish_now {
+            // A core error leaves no complete picture; a batch that is not the
+            // picture needs neither a post nor a cache clean.
+            record_slice(start);
+            return;
+        }
 
         // ---- hand the new frame to the GPU --------------------------------
-        // Written back here, on the task that just wrote it, so the blit in
-        // the next LVGL pass reads DRAM and not a set of dirty cache lines.
-        // One whole-D-cache clean over 65,280 bytes; see present::prepare.
-        let prep_start = now_ms(c);
-        let (pixels, pitch) = frame_source();
-        if !pixels.is_null() {
-            present::prepare(pixels, pitch);
-        }
-        let prep_ms = now_ms(c).wrapping_sub(prep_start);
-
-        let slice_ms = now_ms(c).wrapping_sub(start);
-        SLICE_SUM_MS.fetch_add(slice_ms, Ordering::Relaxed);
-        if slice_ms > SLICE_MAX_MS.load(Ordering::Relaxed) {
-            SLICE_MAX_MS.store(slice_ms, Ordering::Relaxed);
-        }
-
         if FRAME_PENDING.load(Ordering::Acquire) != 0 {
             let since = PENDING_SINCE_MS.load(Ordering::Acquire);
             if now_ms(c).wrapping_sub(since) < PENDING_MAX_MS {
-                // The UI task has not swapped the image yet. Keep emulating
-                // next tick; just do not queue a second frame behind it.
+                // The queued callback reads the same buffer, which this batch
+                // just overwrote. Do not queue again, but do make those newest
+                // pixels coherent before that callback reaches the GPU.
+                prepare_latest_frame(c);
+                record_slice(start);
                 return;
             }
             // The UI never consumed it (lost post or stalled job queue).
@@ -813,11 +844,17 @@ unsafe fn tick_frames(c: *const ContextV1) {
         let now = now_ms(c);
         let last = LAST_PUBLISH_MS.load(Ordering::Acquire);
         if last != 0 && now.wrapping_sub(last) < PUBLISH_MIN_MS {
+            // No callback is pending and this picture will be superseded, so
+            // neither a second post nor a cache clean is needed.
+            record_slice(start);
             return;
         }
+
+        prepare_latest_frame(c);
+        record_slice(start);
+
         LAST_PUBLISH_MS.store(now.max(1), Ordering::Release);
         PENDING_SINCE_MS.store(now.max(1), Ordering::Release);
-        PUB_CONV_MS_SUM.fetch_add(prep_ms, Ordering::Relaxed);
         FRAME_PENDING.store(1, Ordering::Release);
         let Some(ctx_ref) = (c as *const CanopusContext).as_ref() else {
             FRAME_PENDING.store(0, Ordering::Release);
@@ -1003,6 +1040,20 @@ fn reset_frame_state() {
     PALETTE_VALID.store(0, Ordering::Release);
 }
 
+/// Applies the "keep game speed" setting to both schedulers.
+///
+/// `on` drives the frame clock: catch up instead of running at the display
+/// rate. The picture gate is only useful where a refresh costs about as much
+/// as two emulated frames, i.e. in landscape; in portrait publishing every
+/// frame already fits, so gating it would needlessly halve the picture rate
+/// (58 fps -> 29 fps). `landscape` is passed in because the caller knows the
+/// orientation it is building, while `present::landscape_mode()` still holds
+/// the previous one during a rebuild.
+pub(crate) fn set_keep_speed(on: bool, landscape: bool) {
+    FRAME_FLOW.set_keep_speed(on);
+    PUBLISH_GATE.set_enabled(on && landscape);
+}
+
 fn reset_session_counters() {
     LAST_PUBLISH_MS.store(0, Ordering::Release);
     SESSION_START_MS.store(0, Ordering::Release);
@@ -1013,7 +1064,12 @@ fn reset_session_counters() {
     SLICE_MAX_MS.store(0, Ordering::Release);
     EMU_SUM_MS.store(0, Ordering::Release);
     LAST_TICK_MS.store(0, Ordering::Release);
-    NEXT_FRAME_US.store(0, Ordering::Release);
+    FRAME_FLOW.reset();
+    PUBLISH_GATE.reset();
+    CATCHUP_BATCHES.store(0, Ordering::Release);
+    SKIPPED_RENDERS.store(0, Ordering::Release);
+    STALL_DROPPED_FRAMES.store(0, Ordering::Release);
+    STALL_RESETS.store(0, Ordering::Release);
     PENDING_SINCE_MS.store(0, Ordering::Release);
     PERF_WRITTEN.store(0, Ordering::Release);
     PUB_COUNT.store(0, Ordering::Release);
@@ -1109,7 +1165,8 @@ extern "C" fn page_on_resume(_page: *mut PageDescriptor) -> i32 {
         screens::resume();
         // The game was paused, so the emulated clock must not replay the
         // pause as a backlog; the first tick after resume re-anchors.
-        NEXT_FRAME_US.store(0, Ordering::Release);
+        FRAME_FLOW.reset();
+        PUBLISH_GATE.reset();
         // The panel was off and LVGL may have dropped its layer content, so
         // the first frame after resume re-uploads the CLUT and is drawn into a
         // freshly invalidated object. Atomics only, like the rest of this path.
@@ -1131,7 +1188,8 @@ extern "C" fn page_on_pause(_page: *mut PageDescriptor) -> i32 {
     // points at its source and is owned by the framework.
     unsafe {
         PAGE_ACTIVE.store(0, Ordering::Release);
-        NEXT_FRAME_US.store(0, Ordering::Release);
+        FRAME_FLOW.reset();
+        PUBLISH_GATE.reset();
         // A finger that was on the pad when the panel went off will never send
         // its RELEASED; without this the game resumes running into a wall.
         game::release_all();
@@ -1145,7 +1203,8 @@ extern "C" fn page_on_stop(_page: *mut PageDescriptor) -> i32 {
     // until on_ui_destroy.
     unsafe {
         PAGE_ACTIVE.store(0, Ordering::Release);
-        NEXT_FRAME_US.store(0, Ordering::Release);
+        FRAME_FLOW.reset();
+        PUBLISH_GATE.reset();
     }
     0
 }

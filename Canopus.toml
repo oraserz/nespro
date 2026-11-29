@@ -2,8 +2,8 @@ schema = 1
 
 [module]
 id = "nespro"
-version = "0.8.1"
-version_code = 142
+version = "0.9.12"
+version_code = 155
 kind = "target"
 language = "rust"
 lifecycle = "removable"

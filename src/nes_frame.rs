@@ -93,6 +93,7 @@ pub fn build_palette_lut(
 /// `str`. The module is built with `opt-level = z`, so the unrolling has to
 /// be explicit — the optimiser will not add it.
 #[inline(always)]
+#[allow(dead_code)] // host tests pin the palette conversion; the device path rotates instead
 pub fn convert_row(src: &[u8], lut: &[u32; PALETTE_ENTRIES], dst: &mut [u32]) {
     let (dst4, _) = dst.as_chunks_mut::<4>();
     let (src4, _) = src.as_chunks::<4>();
@@ -108,6 +109,7 @@ pub fn convert_row(src: &[u8], lut: &[u32; PALETTE_ENTRIES], dst: &mut [u32]) {
 ///
 /// `src` is QuickNES's render buffer with `src_pitch` bytes between rows (it
 /// renders into a wider buffer, 272 bytes), `dst` is the ARGB framebuffer.
+#[allow(dead_code)] // host tests pin the palette conversion
 pub fn convert_rows(
     src: &[u8],
     src_pitch: usize,
@@ -123,8 +125,10 @@ pub fn convert_rows(
     }
 }
 
-/// Whole-frame conversion. Used by the host test and by the first frame after
-/// a page open; the device path converts only the scanlines that changed.
+/// Whole-frame conversion. The device's direct path blits the index buffer
+/// itself and the fallback converts the rotated picture, so today only the
+/// host tests use this.
+#[allow(dead_code)]
 pub fn convert_frame(
     src: &[u8],
     src_pitch: usize,

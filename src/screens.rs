@@ -59,12 +59,106 @@ const W: i32 = WIDTH;
 /// it needs the real number rather than the stock content box.
 const PANEL_H: i32 = 480;
 
-/// Game page: the picture sits 6 px below the top edge — enough that the panel
-/// corners do not shave its first scanlines — and the controls own everything
-/// under it. All distances here are deliberately tight; a 240 px picture and a
-/// 240 px controller leave no room for air.
-const PICTURE_Y: i32 = 6;
+/// Portrait: the picture sits above the controller, six pixels below the top
+/// edge (flush looked like the panel cropped the first scanline and the corners
+/// are rounded).
+const PICTURE_Y_PORTRAIT: i32 = 6;
+/// Landscape: the quarter-turned, uniformly scaled frame (336x358) centred in
+/// the panel; the page's black background is the bars above and below it.
+const PICTURE_Y_LANDSCAPE: i32 = (PANEL_H - present::LANDSCAPE_H) / 2;
 const PAD_Y: i32 = 248;
+
+/// Which orientation the game page in the tree was built for. The gestures and
+/// the pad hit test read it; it is set by `build_game` and survives until the
+/// next page build.
+static LANDSCAPE_UI: AtomicU8 = AtomicU8::new(0);
+
+fn landscape_ui() -> bool {
+    LANDSCAPE_UI.load(Ordering::Relaxed) != 0
+}
+
+/// "隐藏界面" is a visual filter, not a teardown: the controller is still
+/// built, still clickable and still resolves every key, only its plates and
+/// glyphs are painted at zero alpha. Tearing the pads out of the tree (the
+/// 0.9.8 behaviour) left the user with a picture they could not play.
+static GUI_HIDDEN: AtomicU8 = AtomicU8::new(0);
+
+fn gui_hidden() -> bool {
+    GUI_HIDDEN.load(Ordering::Relaxed) != 0
+}
+
+/// Opacity of a pad key's plate. Portrait keeps the 0.9.5 value; landscape
+/// drops to 10 % so the picture reads through. Zero when the controller is
+/// hidden — invisible, not disabled.
+fn key_plate_opa() -> u32 {
+    if gui_hidden() {
+        0
+    } else if landscape_ui() {
+        LAND_KEY_OPA
+    } else {
+        KEY_OPA
+    }
+}
+
+/// Opacity of a pad key's glyph. Landscape lettering sits at 75 % (191/255):
+/// bright enough to locate the key on a dark picture, soft enough not to sit
+/// on top of the game art like a sticker. Portrait keeps 0.9.5's fully opaque
+/// lettering.
+fn key_glyph_opa() -> u32 {
+    if gui_hidden() {
+        0
+    } else if landscape_ui() {
+        LAND_GLYPH_OPA
+    } else {
+        255
+    }
+}
+
+/// First panel row that belongs to the controller. Landscape has no reserved
+/// strip — the controls float over the picture — so the whole page is the
+/// page's own gesture surface there.
+fn pad_top() -> i32 {
+    if landscape_ui() {
+        PANEL_H
+    } else {
+        PAD_Y
+    }
+}
+
+/// The frame the band is held in with the landscape picture: 480x336, with the
+/// panel's top edge on the viewer's left. Viewer `(u, v)` is panel
+/// `(PANEL_W - v, u)`, so a `w x h` rect becomes `h x w` at
+/// `(PANEL_W - (v + h), u)`.
+fn land_rect(u: i32, v: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    (W - (v + h), u, h, w)
+}
+
+fn land_point(x: i32, y: i32) -> (i32, i32) {
+    (y, W - x)
+}
+
+/// The d-pad's acceptance area in the held frame: the whole cross including
+/// the gaps between the arms. The top follows the shifted ↑ face (72), so the
+/// box is exactly the union of the four faces; `LAND_HIT_PAD` then widens it
+/// on every side.
+const LAND_DPAD_U0: i32 = 0;
+const LAND_DPAD_U1: i32 = 180;
+const LAND_DPAD_V0: i32 = 72;
+const LAND_DPAD_V1: i32 = 292;
+
+/// How far outside a painted landscape key still counts as that key, in
+/// held-frame pixels. The faces are 10 % opaque, so the eye aims at the glyph
+/// and the thumb lands beside it; the paint itself does not grow.
+const LAND_HIT_PAD: i32 = 12;
+/// Same slack for the baked A/B/select/start faces. Smaller than the arrows'
+/// because two of them sit 46 px apart.
+const LAND_KEY_HIT_PAD: i32 = 8;
+
+/// Landscape tools swipe, in panel pixels: half of the portrait panel's width,
+/// so a thumb resting on the pad cannot page out by accident and a deliberate
+/// upward swipe in the held view still reaches it.
+const LAND_SWIPE_MIN_DX: i32 = 120;
+const LAND_SWIPE_MAX_DY: i32 = 60;
 /// The d-pad's acceptance area, in content coordinates: the whole cross
 /// including the gaps between the arms. A press has to start here to be a
 /// d-pad gesture at all; which direction it means is decided per arrow.
@@ -96,9 +190,20 @@ const PROP_PAD_LEFT: u32 = 0x12;
 const PROP_PAD_RIGHT: u32 = 0x13;
 const PROP_BG_COLOR: u32 = 0x1C;
 const PROP_BG_OPA: u32 = 0x1D;
+/// `LV_STYLE_OPA` as this firmware numbers it: property **95** (0x5F), not
+/// the public LVGL 9 slot. The .043 opacity wrapper at runtime `0x002be9f4`
+/// loads exactly `0x5f` into r1 and calls the same style dispatcher
+/// `lvx_object_set_local_style_u32` uses (evidence
+/// `EVID-UI-1043-OPACITY-001`), and the renderer multiplies it into the
+/// layer's own opacity. It applies to the object *and its children*, so it is
+/// the wrong tool for fading a plate while keeping a glyph: use `BG_OPA` for
+/// the plate and `TEXT_OPA` / this property on the glyph object instead.
+const PROP_OPA: u32 = 95;
 const PROP_RADIUS: u32 = 0x2C;
 const PROP_BORDER_WIDTH: u32 = 0x30;
 const PROP_TEXT_COLOR: u32 = 0x58;
+/// Text opacity, same slot as public LVGL 9 (`LV_STYLE_TEXT_OPA`, 89).
+const PROP_TEXT_OPA: u32 = 89;
 
 /// `lv_align_t`.
 const ALIGN_TOP_LEFT: u32 = 1;
@@ -184,6 +289,14 @@ const R_QUICK_LOAD: u32 = 81;
 const R_TOOLS_CLOSE: u32 = 83;
 const R_LATCH: u32 = 84;
 const R_AUTOSAVE: u32 = 85;
+/// Settings, experimental section: turn the landscape picture (and its pad
+/// layout) on or off.
+const R_LANDSCAPE: u32 = 86;
+/// Settings, experimental section: keep the NES clock when the picture rate
+/// drops (off = the display rate is the game's rate).
+const R_KEEP_SPEED: u32 = 87;
+/// Settings, experimental section: draw the game without its controller.
+const R_HIDE_GUI: u32 = 90;
 const R_MSG_OK: u32 = 96;
 
 /// Tools screen: open settings, and come back here when they close.
@@ -207,6 +320,13 @@ const R_MGR_SAVE_DO: u32 = 210;
 const R_MGR_DELETE_DO: u32 = 220;
 /// The system back gesture while a dialog is up.
 const R_MODAL_CLOSE: u32 = 232;
+
+// ---- library --------------------------------------------------------------
+// `R_ROM` is 10 and 48 wide, so the library's own codes start clear of it.
+/// A library row was held: ask to delete the file. 48 wide, as `R_ROM`.
+const R_LIB_HOLD: u32 = 300;
+/// Deleting the ROM was confirmed.
+const R_LIB_DELETE_DO: u32 = 360;
 
 // ---------------------------------------------------------------------------
 // Page state
@@ -634,12 +754,23 @@ unsafe fn pad_button(
     label: &[u8],
     title_style: bool,
     decoration: bool,
+    bg: u32,
 ) -> *mut c_void {
-    let obj = unsafe { container(parent, x, y, w, h, Some(C_BUTTON), radius) };
+    let obj = unsafe { container(parent, x, y, w, h, Some(bg), radius) };
     if obj.is_null() {
         return obj;
     }
     unsafe {
+        // Plate and glyph carry separate opacities: landscape fades the plate
+        // to 10 % and the lettering to 75 %. One object-wide opacity would
+        // multiply into the label and make the white text unreadable.
+        bp::lvx_object_set_local_style_u32(obj, PROP_BG_OPA, key_plate_opa(), 0);
+        if gui_hidden() {
+            // Belt and braces: the object-wide opacity is proven on this
+            // firmware, so hiding the key does not depend on `TEXT_OPA` being
+            // honoured. Zero alpha still participates in hit testing.
+            bp::lvx_object_set_local_style_u32(obj, PROP_OPA, 0, 0);
+        }
         let index = PAD_USED;
         if index < PAD_MAX {
             PAD_KEYS[index] = key;
@@ -693,6 +824,7 @@ unsafe fn pad_button(
             };
             bp::lvx_style_apply(text, style as *const c_void, 255, 0);
             bp::lvx_object_set_local_style_u32(text, PROP_TEXT_COLOR, C_TEXT, 0);
+            bp::lvx_object_set_local_style_u32(text, PROP_TEXT_OPA, key_glyph_opa(), 0);
             let mut buf: [u8; 16] = [0; 16];
             unsafe { put(buf.as_mut_ptr(), 16, label) };
             bp::lvx_label_set_text(text, buf.as_ptr());
@@ -702,13 +834,100 @@ unsafe fn pad_button(
     obj
 }
 
+/// A pad key whose face is a baked, already-rotated image instead of stock
+/// text — the landscape A/B/select/start labels. The firmware exposes no text
+/// rotation to a module, so the glyphs are pre-turned in `assets` and drawn as
+/// an `lv_image`.
+unsafe fn pad_button_image(
+    parent: *mut c_void,
+    key: u8,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: u32,
+    image: *const c_void,
+    image_w: i32,
+    image_h: i32,
+    bg: u32,
+) -> *mut c_void {
+    // Reserve the slot first: the transparent hit ring below needs the same
+    // cookie the face uses, so both resolve to one key.
+    let index = PAD_USED;
+    if index < PAD_MAX {
+        PAD_KEYS[index] = key;
+        PAD_RADII[index] = radius;
+        PAD_USED = index + 1;
+    }
+    let cookie = index as *mut c_void;
+    unsafe {
+        // Landscape: a transparent box around the face gives the thumb
+        // `LAND_KEY_HIT_PAD` px of slack. It is created before the face, so
+        // the face stays on top and wins a press inside it; the box only sees
+        // presses on the ring outside. The painted size does not change.
+        if landscape_ui() && index < PAD_MAX {
+            let pad = LAND_KEY_HIT_PAD;
+            let hit =
+                container(parent, x - pad, y - pad, w + pad * 2, h + pad * 2, None, 0);
+            if !hit.is_null() {
+                bp::lvx_object_add_flag(hit, FLAG_CLICKABLE);
+                bp::lvx_object_clear_flag(hit, FLAG_SCROLLABLE);
+                bp::lvx_event_add(hit, pad_press, EV_PRESSED, cookie);
+                bp::lvx_event_add(hit, pad_release, EV_RELEASED, cookie);
+                bp::lvx_event_add(hit, pad_release, EV_PRESS_LOST, cookie);
+            }
+        }
+        let obj = container(parent, x, y, w, h, Some(bg), radius);
+        if obj.is_null() {
+            return obj;
+        }
+        // Plate only; the baked glyph keeps its own opacity below.
+        bp::lvx_object_set_local_style_u32(obj, PROP_BG_OPA, key_plate_opa(), 0);
+        if gui_hidden() {
+            bp::lvx_object_set_local_style_u32(obj, PROP_OPA, 0, 0);
+        }
+        if index < PAD_MAX {
+            PAD_OBJS[index] = obj;
+        }
+        bp::lvx_object_add_flag(obj, FLAG_CLICKABLE);
+        bp::lvx_object_clear_flag(obj, FLAG_SCROLLABLE);
+        if index < PAD_MAX {
+            bp::lvx_event_add(obj, pad_press, EV_PRESSED, cookie);
+            bp::lvx_event_add(obj, pad_release, EV_RELEASED, cookie);
+            bp::lvx_event_add(obj, pad_release, EV_PRESS_LOST, cookie);
+        }
+        let img = bp::lvx_image_create(obj);
+        if !img.is_null() {
+            bp::lvx_image_set_src(img, image);
+            bp::lvx_image_set_scale(img, 256, 256);
+            // The baked lettering gets the same 75 % as the stock labels;
+            // only the plate under it is faded to 10 %.
+            bp::lvx_object_set_local_style_u32(img, PROP_OPA, key_glyph_opa(), 0);
+            bp::lvx_object_set_size(img, image_w, image_h);
+            bp::lvx_object_align(img, ALIGN_CENTER, 0, 0);
+            // The child can be the press target on this firmware; give it the
+            // same handlers as its button.
+            bp::lvx_object_add_flag(img, FLAG_CLICKABLE);
+            bp::lvx_object_clear_flag(img, FLAG_SCROLLABLE);
+            if index < PAD_MAX {
+                bp::lvx_event_add(img, pad_press, EV_PRESSED, cookie);
+                bp::lvx_event_add(img, pad_release, EV_RELEASED, cookie);
+                bp::lvx_event_add(img, pad_release, EV_PRESS_LOST, cookie);
+            }
+        }
+        obj
+    }
+}
+
 unsafe fn rect_bg(obj: *mut c_void, color: u32, radius: u32) {
     if obj.is_null() {
         return;
     }
     unsafe {
         bp::lvx_object_set_local_style_u32(obj, PROP_BG_COLOR, color, 0);
-        bp::lvx_object_set_local_style_u32(obj, PROP_BG_OPA, 255, 0);
+        // A press changes the colour, never the translucency; the resting and
+        // pressed plates share `key_plate_opa` (hidden still means zero).
+        bp::lvx_object_set_local_style_u32(obj, PROP_BG_OPA, key_plate_opa(), 0);
         bp::lvx_object_set_local_style_u32(obj, PROP_RADIUS, radius, 0);
     }
 }
@@ -768,6 +987,10 @@ static mut PAD_USED: usize = 0;
 /// able to navigate.
 static LAST_PRESS_Y: AtomicI32 = AtomicI32::new(-1);
 static LAST_PRESS_MS: AtomicU32 = AtomicU32::new(0);
+/// Set when that press landed on a game control (pad key or d-pad). Landscape
+/// floats the controls over the whole panel, so `LAST_PRESS_Y` alone cannot
+/// tell a page swipe from a stray edge swipe that started on a button.
+static LAST_PRESS_PAD: AtomicU8 = AtomicU8::new(0);
 /// Set when the page's own swipe already queued `R_BACK`; the firmware's
 /// completion callback for the same physical swipe arrives afterwards and
 /// must not close the tools page it just opened.
@@ -778,6 +1001,12 @@ const PRESS_FRESH_MS: u32 = 1000;
 fn record_press(y: i32) {
     LAST_PRESS_Y.store(y, Ordering::Release);
     LAST_PRESS_MS.store(crate::now_ms(crate::ctx()), Ordering::Release);
+    LAST_PRESS_PAD.store(0, Ordering::Release);
+}
+
+fn record_press_on_pad(y: i32) {
+    record_press(y);
+    LAST_PRESS_PAD.store(1, Ordering::Release);
 }
 
 fn press_is_fresh() -> bool {
@@ -789,7 +1018,7 @@ fn press_is_fresh() -> bool {
 
 extern "C" fn pad_press(event: *mut c_void) {
     if let Some((_x, y)) = unsafe { point_of(event) } {
-        record_press(y);
+        record_press_on_pad(y);
     }
     let index = unsafe { bp::lvx_event_get_user_data(event) };
     if index >= PAD_MAX {
@@ -801,7 +1030,11 @@ extern "C" fn pad_press(event: *mut c_void) {
     }
     log_touch(b"bp", key as i32, index as i32);
     game::press(key);
-    unsafe { rect_bg(PAD_OBJS[index], C_ACCENT, PAD_RADII[index]) };
+    // Landscape: the design has no pressed state — the keys are flat black
+    // 20 % squares and must not change when they are pressed.
+    if !landscape_ui() {
+        unsafe { rect_bg(PAD_OBJS[index], C_ACCENT, PAD_RADII[index]) };
+    }
 }
 
 extern "C" fn pad_release(event: *mut c_void) {
@@ -814,7 +1047,9 @@ extern "C" fn pad_release(event: *mut c_void) {
         return;
     }
     game::release(key);
-    unsafe { rect_bg(PAD_OBJS[index], C_BUTTON, PAD_RADII[index]) };
+    if !landscape_ui() {
+        unsafe { rect_bg(PAD_OBJS[index], C_BUTTON, PAD_RADII[index]) };
+    }
 }
 
 /// Index of `key` in the pad table, or `PAD_MAX` when it is not there.
@@ -830,6 +1065,10 @@ fn pad_index_of(key: u8) -> usize {
 }
 
 fn paint_key(key: u8, on: bool) {
+    // Landscape keys have no pressed state (design: flat 20 % black squares).
+    if landscape_ui() {
+        return;
+    }
     let index = pad_index_of(key);
     if index < PAD_MAX {
         unsafe {
@@ -862,9 +1101,32 @@ const PAD_ARROWS: [PadArrow; 4] = [
     PadArrow { key: game::KEY_DOWN, x: 88, y: 152, w: 52, h: 48, label: b"\xE2\x86\x93" },
 ];
 
+/// The design's cross in the held frame (480x336): square 68/80 px keys on a
+/// 180 宽 x 234 高的 cross, no corner radius.
+///
+/// The glyphs are the panel-space characters that point the right way once the
+/// band is turned: the game's up is the panel's +x ("→"), its left the panel's
+/// -y ("↑"), and so on.
+const LAND_ARROWS: [PadArrow; 4] = [
+    PadArrow { key: game::KEY_UP, x: 56, y: 72, w: 68, h: 68, label: b"\xE2\x86\x92" },
+    PadArrow { key: game::KEY_DOWN, x: 56, y: 224, w: 68, h: 68, label: b"\xE2\x86\x90" },
+    PadArrow { key: game::KEY_LEFT, x: 0, y: 142, w: 80, h: 80, label: b"\xE2\x86\x91" },
+    PadArrow { key: game::KEY_RIGHT, x: 100, y: 142, w: 80, h: 80, label: b"\xE2\x86\x93" },
+];
+
 /// Corner radius of an arrow; the arms share one so the cross looks drawn, not
 /// assembled.
 const PAD_ARROW_RADIUS: u32 = 12;
+
+/// Portrait pad plate opacity: the 0.9.5 value, unchanged. 110/255 ≈ 43 %.
+const KEY_OPA: u32 = 110;
+
+/// Landscape pad plate: 10 % (26/255) so the picture stays readable under the
+/// keys. The glyphs on top of it sit at 75 % — see `key_glyph_opa`.
+const LAND_KEY_OPA: u32 = 26;
+/// Landscape glyph opacity: 75 % (191/255).
+const LAND_GLYPH_OPA: u32 = 191;
+const LAND_BUTTON_COLOR: u32 = 0x000000;
 
 fn stick_release() {
     let key = STICK_KEY.swap(0, Ordering::AcqRel);
@@ -879,6 +1141,24 @@ fn stick_release() {
 /// Rectangles, not quadrants: the corners of the d-pad box are empty and must
 /// not press anything, and a tap has to mean the arrow it visually hit.
 fn arrow_at(x: i32, y: i32) -> u8 {
+    if landscape_ui() {
+        let (u, v) = land_point(x, y);
+        // Nearest painted face wins, and only within `LAND_HIT_PAD` of it:
+        // the corners between two arms stay dead, while a thumb that lands a
+        // few pixels outside an arrow still gets that arrow.
+        let mut best = 0u8;
+        let mut best_d = LAND_HIT_PAD + 1;
+        for arrow in LAND_ARROWS.iter() {
+            let dx = (arrow.x - u).max(u - (arrow.x + arrow.w - 1)).max(0);
+            let dy = (arrow.y - v).max(v - (arrow.y + arrow.h - 1)).max(0);
+            let d = dx.max(dy);
+            if d < best_d {
+                best_d = d;
+                best = arrow.key;
+            }
+        }
+        return if best_d <= LAND_HIT_PAD { best } else { 0 };
+    }
     let y = y - PAD_Y;
     for arrow in PAD_ARROWS.iter() {
         if x >= arrow.x && x < arrow.x + arrow.w && y >= arrow.y && y < arrow.y + arrow.h {
@@ -886,6 +1166,18 @@ fn arrow_at(x: i32, y: i32) -> u8 {
         }
     }
     0
+}
+
+/// Whether a panel point is inside the d-pad's acceptance area.
+fn in_dpad(x: i32, y: i32) -> bool {
+    if landscape_ui() {
+        let (u, v) = land_point(x, y);
+        return u >= LAND_DPAD_U0 - LAND_HIT_PAD
+            && u <= LAND_DPAD_U1 + LAND_HIT_PAD
+            && v >= LAND_DPAD_V0 - LAND_HIT_PAD
+            && v <= LAND_DPAD_V1 + LAND_HIT_PAD;
+    }
+    x >= DPAD_X0 && x <= DPAD_X1 && y >= DPAD_Y0 && y <= DPAD_Y1
 }
 
 /// Maps a touch point to the direction to hold.
@@ -897,7 +1189,7 @@ fn arrow_at(x: i32, y: i32) -> u8 {
 /// centre, the seams between the arms and the space beside the cross press
 /// nothing, and the highlight follows exactly what the game receives.
 fn stick_update(x: i32, y: i32) {
-    if x < DPAD_X0 || x > DPAD_X1 || y < DPAD_Y0 || y > DPAD_Y1 {
+    if !in_dpad(x, y) {
         stick_release();
         return;
     }
@@ -920,13 +1212,13 @@ extern "C" fn stick_press(event: *mut c_void) {
         log_touch(b"p0", 0, 0);
         return;
     };
-    record_press(y);
+    record_press_on_pad(y);
     // A press that starts outside the cross is not a d-pad gesture: the pad
     // container is full width, and the empty space beside the cross (and the
     // margins around A/B) must not arm it. Dropping any state left over from
     // an earlier press (screen-off never sends RELEASED) is part of that: the
     // next PRESSING must not be able to press a direction from here.
-    if x < DPAD_X0 || x > DPAD_X1 || y < DPAD_Y0 || y > DPAD_Y1 {
+    if !in_dpad(x, y) {
         log_touch(b"px", x, y);
         STICK_ON.store(0, Ordering::Release);
         stick_release();
@@ -1044,9 +1336,11 @@ unsafe fn point_of(event: *mut c_void) -> Option<(i32, i32)> {
 }
 
 /// Records the start of a page gesture. A press that begins on the controller
-/// is not one: the pad owns every touch from `PAD_Y` down, and a drag that
+/// is not one: the pad owns every touch from `pad_top()` down, and a drag that
 /// starts there must leave the page exactly where it is — no pause, no page
 /// switch, no firmware page-out (the system back is consumed on this screen).
+/// Landscape floats the controls over the picture, so every press that reaches
+/// the page itself starts a gesture there.
 extern "C" fn gesture_down(event: *mut c_void) {
     let Some((x, y)) = (unsafe { point_of(event) }) else {
         log_touch(b"s0", 0, 0);
@@ -1054,7 +1348,7 @@ extern "C" fn gesture_down(event: *mut c_void) {
         return;
     };
     record_press(y);
-    if y >= PAD_Y {
+    if y >= pad_top() {
         log_touch(b"sx", x, y);
         SWIPE_VALID.store(0, Ordering::Release);
         return;
@@ -1067,6 +1361,33 @@ extern "C" fn gesture_down(event: *mut c_void) {
     SWIPE_VALID.store(1, Ordering::Release);
 }
 
+/// The gesture in panel pixels, exactly as in portrait — the panel's rightward
+/// swipe is the one the page has always used. Held sideways that same swipe
+/// runs up the landscape view, which is what the panel's own back gesture
+/// does too; only the threshold grows.
+fn swipe_delta(x: i32, y: i32) -> (i32, i32) {
+    (
+        x - SWIPE_X.load(Ordering::Relaxed),
+        y - SWIPE_Y.load(Ordering::Relaxed),
+    )
+}
+
+fn swipe_min_dx() -> i32 {
+    if landscape_ui() {
+        LAND_SWIPE_MIN_DX
+    } else {
+        SWIPE_MIN_DX
+    }
+}
+
+fn swipe_max_dy() -> i32 {
+    if landscape_ui() {
+        LAND_SWIPE_MAX_DY
+    } else {
+        SWIPE_MAX_DY
+    }
+}
+
 /// Checks one travelling point. A qualifying rightward, roughly horizontal
 /// travel only **arms** the gesture: the page is switched on lift (or on a
 /// press-lost), never while the panel still owns the press.
@@ -1074,9 +1395,8 @@ fn swipe_observe(x: i32, y: i32) {
     if SWIPE_VALID.load(Ordering::Acquire) == 0 {
         return;
     }
-    let dx = x - SWIPE_X.load(Ordering::Relaxed);
-    let dy = y - SWIPE_Y.load(Ordering::Relaxed);
-    if dx >= SWIPE_MIN_DX && dy.abs() <= SWIPE_MAX_DY {
+    let (dx, dy) = swipe_delta(x, y);
+    if dx >= swipe_min_dx() && dy.abs() <= swipe_max_dy() {
         SWIPE_DX.store(dx, Ordering::Relaxed);
         SWIPE_DY.store(dy, Ordering::Relaxed);
         SWIPE_ARMED.store(1, Ordering::Release);
@@ -1117,8 +1437,7 @@ extern "C" fn gesture_up(event: *mut c_void) {
     let armed = SWIPE_ARMED.load(Ordering::Acquire) != 0;
     let point = unsafe { point_of(event) };
     if let Some((x, y)) = point {
-        let dx = x - SWIPE_X.load(Ordering::Relaxed);
-        let dy = y - SWIPE_Y.load(Ordering::Relaxed);
+        let (dx, dy) = swipe_delta(x, y);
         log_touch(b"su", dx, dy.abs());
     } else {
         log_touch(b"s0", 0, 0);
@@ -1129,9 +1448,8 @@ extern "C" fn gesture_up(event: *mut c_void) {
             SWIPE_DY.load(Ordering::Relaxed),
         );
     } else if let Some((x, y)) = point {
-        let dx = x - SWIPE_X.load(Ordering::Relaxed);
-        let dy = y - SWIPE_Y.load(Ordering::Relaxed);
-        if dx >= SWIPE_MIN_DX && dy.abs() <= SWIPE_MAX_DY {
+        let (dx, dy) = swipe_delta(x, y);
+        if dx >= swipe_min_dx() && dy.abs() <= swipe_max_dy() {
             swipe_fire(dx, dy);
         }
     }
@@ -1231,7 +1549,14 @@ pub fn request_back() -> bool {
             if press_is_fresh() { LAST_PRESS_Y.load(Ordering::Acquire) } else { -1 },
             0,
         );
-        if press_is_fresh() && LAST_PRESS_Y.load(Ordering::Acquire) < PAD_Y {
+        // The firmware's system-back gesture is the fallback for a swipe whose
+        // travelling points the firmware took before LVGL saw them. It has no
+        // coordinates, so it relies on the press recorded above: never on a
+        // control press (landscape has no pad strip to use as a dividing line).
+        if press_is_fresh()
+            && LAST_PRESS_PAD.load(Ordering::Acquire) == 0
+            && (landscape_ui() || LAST_PRESS_Y.load(Ordering::Acquire) < pad_top())
+        {
             post(R_BACK);
         }
         BACK_SERVED.store(0, Ordering::Release);
@@ -1457,6 +1782,15 @@ unsafe fn apply(c: *const ContextV1, request: u32) {
         unsafe { show(c, S_LAUNCH) };
         return;
     }
+    // ---- library -----------------------------------------------------------
+    if request >= R_LIB_HOLD && request < R_LIB_HOLD + 48 {
+        unsafe { open_rom_delete_dialog((request - R_LIB_HOLD) as u8) };
+        return;
+    }
+    if request >= R_LIB_DELETE_DO && request < R_LIB_DELETE_DO + 48 {
+        unsafe { delete_rom_and_report(c, (request - R_LIB_DELETE_DO) as u8) };
+        return;
+    }
     // ---- save manager ------------------------------------------------------
     // Every dialog below is the stock prefab; the request codes only say which
     // question was answered.
@@ -1612,6 +1946,29 @@ unsafe fn apply(c: *const ContextV1, request: u32) {
             unsafe { store::set_save_on_exit(c, on) };
             unsafe { show(c, S_SETTINGS) };
         }
+        R_LANDSCAPE => {
+            // Applies the next time the game page is built; a game paused
+            // behind the tools page comes back in the new orientation.
+            let on = !unsafe { store::landscape(c) };
+            unsafe { store::set_landscape(c, on) };
+            unsafe { show(c, S_SETTINGS) };
+        }
+        R_KEEP_SPEED => {
+            // Takes effect on the next tick: the frame clock and the picture
+            // gate are reset by the setter, so the change cannot replay the
+            // backlog of the mode that was just switched off.
+            let on = !unsafe { store::keep_speed(c) };
+            unsafe { store::set_keep_speed(c, on) };
+            crate::set_keep_speed(on, landscape_ui());
+            unsafe { show(c, S_SETTINGS) };
+        }
+        R_HIDE_GUI => {
+            // Applies the next time the game page is built, which is also
+            // how the paused game comes back from this settings page.
+            let on = !unsafe { store::hide_gui(c) };
+            unsafe { store::set_hide_gui(c, on) };
+            unsafe { show(c, S_SETTINGS) };
+        }
         R_MSG_OK => unsafe { leave_message(c) },
         _ => {}
     }
@@ -1724,7 +2081,7 @@ unsafe fn show(c: *const ContextV1, screen: u8) {
             return;
         }
         PAGE.store(content, Ordering::Release);
-        unsafe { build_game(content) };
+        unsafe { build_game(c, content) };
         return;
     }
 
@@ -1952,13 +2309,18 @@ unsafe fn build_library(content: *mut c_void) {
             let Some(rom) = store::rom(i as u8) else { continue };
             let mut size = [0u8; 24];
             let n = size_text(&mut size, rom.size_bytes());
-            prev = row(
+            // Tap starts the game; hold offers to delete the file. The prefab
+            // fires the release click after a long press as well, so
+            // `on_row_hold` sets `LONG_FIRED` and `on_row_click` drops it —
+            // same pairing the save manager uses.
+            prev = row_menu(
                 content,
                 prev,
                 rom.display(),
                 &size[..n],
                 bp::TRAILING_FORWARD,
                 R_ROM + i as u32,
+                R_LIB_HOLD + i as u32,
             );
         }
         if end < roms as usize {
@@ -1974,6 +2336,66 @@ unsafe fn build_library(content: *mut c_void) {
                 bp::TRAILING_FORWARD,
                 R_LIB_MORE,
             );
+        }
+    }
+}
+
+/// Held a library row: "delete this file?" — the stock prefab, same as the
+/// save manager's delete prompt. The body repeats the size because the row's
+/// subtitle is the only place it is shown and the prompt must be answerable on
+/// its own; it also says the saves stay, which is the question a user actually
+/// has at this point.
+unsafe fn open_rom_delete_dialog(index: u8) {
+    let Some(rom) = store::rom(index) else { return };
+    let mut body = Buf::<160>::new();
+    body.push("删除 ".as_bytes());
+    body.push(rom.display());
+    body.push(b"\n");
+    let mut size = [0u8; 24];
+    let n = size_text(&mut size, rom.size_bytes());
+    body.push(&size[..n]);
+    body.push("，存档保留".as_bytes());
+    unsafe {
+        open_dialog(
+            body.bytes(),
+            "取消".as_bytes(),
+            "删除".as_bytes(),
+            0,
+            R_LIB_DELETE_DO + index as u32,
+        );
+    }
+}
+
+/// Deletes one ROM and rebuilds the library from what is left.
+///
+/// The table is compacted by the rescan, so every index held elsewhere is
+/// stale afterwards: `SELECTED` is cleared (it may point at any row) and the
+/// page index is clamped so deleting the only entry of the last page does not
+/// land on an empty list. A failure goes through the message screen, whose
+/// button returns here rather than to the home screen.
+unsafe fn delete_rom_and_report(c: *const ContextV1, index: u8) {
+    let Some(rom) = store::rom(index) else {
+        unsafe { show(c, S_LIBRARY) };
+        return;
+    };
+    // The rescan below overwrites the table this borrow points into.
+    let mut name = [0u8; 64];
+    let len = rom.name().len();
+    name[..len].copy_from_slice(rom.name());
+    match unsafe { store::delete_rom(c, &name[..len]) } {
+        Ok(()) => {
+            SELECTED.store(0xFF, Ordering::Release);
+            let roms = store::rom_count() as u32;
+            let pages = roms.div_ceil(PAGE_ROWS as u32).max(1) as u8;
+            if LIB_PAGE.load(Ordering::Acquire) >= pages {
+                LIB_PAGE.store(pages - 1, Ordering::Release);
+            }
+            unsafe { show(c, S_LIBRARY) };
+        }
+        Err(reason) => {
+            set_message("没删掉", reason);
+            MSG_NEXT.store(S_LIBRARY, Ordering::Release);
+            unsafe { show(c, S_MESSAGE) };
         }
     }
 }
@@ -2296,6 +2718,12 @@ const T_LATCH_OFF: &str = "按住方向才移动";
 const T_AUTOSAVE: &str = "退出时自动保存";
 const T_AUTOSAVE_ON: &str = "离开游戏时存一份";
 const T_AUTOSAVE_OFF: &str = "退出时不保存";
+const T_KEEP_SPEED: &str = "保持游戏速度";
+const T_KEEP_SPEED_ON: &str = "掉帧时仍按原速运行";
+const T_KEEP_SPEED_OFF: &str = "游戏速度跟随显示";
+const T_HIDE_GUI: &str = "隐藏界面";
+const T_HIDE_GUI_ON: &str = "按键隐形，仍可操作";
+const T_HIDE_GUI_OFF: &str = "显示方向键和按钮";
 
 unsafe fn build_settings(c: *const ContextV1, content: *mut c_void) {
     unsafe {
@@ -2322,11 +2750,58 @@ unsafe fn build_settings(c: *const ContextV1, content: *mut c_void) {
             R_AUTOSAVE,
         );
 
-        row(
+        // Experimental: the landscape picture and its floating pad, and the
+        // frame-flow switch that decides whether a slow picture rate slows the
+        // game down with it.
+        let head = row(
             content,
             row2,
+            "实验性功能".as_bytes(),
+            b"",
+            bp::TRAILING_NONE,
+            0,
+        );
+        let landscape = unsafe { store::landscape(c) };
+        let row3 = row_switch(
+            content,
+            head,
+            "横屏显示".as_bytes(),
+            "旋转画面，可能更卡".as_bytes(),
+            landscape,
+            R_LANDSCAPE,
+        );
+        let keep_speed = unsafe { store::keep_speed(c) };
+        let row4 = row_switch(
+            content,
+            row3,
+            T_KEEP_SPEED.as_bytes(),
+            if keep_speed {
+                T_KEEP_SPEED_ON.as_bytes()
+            } else {
+                T_KEEP_SPEED_OFF.as_bytes()
+            },
+            keep_speed,
+            R_KEEP_SPEED,
+        );
+        let hide_gui = unsafe { store::hide_gui(c) };
+        let row5 = row_switch(
+            content,
+            row4,
+            T_HIDE_GUI.as_bytes(),
+            if hide_gui {
+                T_HIDE_GUI_ON.as_bytes()
+            } else {
+                T_HIDE_GUI_OFF.as_bytes()
+            },
+            hide_gui,
+            R_HIDE_GUI,
+        );
+
+        row(
+            content,
+            row5,
             "关于".as_bytes(),
-            b"nespro 0.8.1 \xC2\xB7 0nd9ama \xC2\xB7 GPL2",
+            b"nespro 0.9.12 \xC2\xB7 0nd9ama \xC2\xB7 GPL2",
             bp::TRAILING_NONE,
             0,
         );
@@ -2408,7 +2883,122 @@ unsafe fn build_tools(c: *const ContextV1, content: *mut c_void) {
 // Game
 // ---------------------------------------------------------------------------
 
-unsafe fn build_game(content: *mut c_void) {
+/// Landscape A/B/select/start faces, quarter-turned ARGB8888 images.
+///
+/// `assets/land_labels.bin` is produced by `scripts/land_labels.py` and holds
+/// four blocks in this order (A, B, select, start), each
+/// `u16 width, u16 height, u32 reserved`, then `width * height` BGRA words.
+const LABEL_BYTES: usize = include_bytes!("../assets/land_labels.bin").len();
+
+#[repr(align(4))]
+struct AlignedLabels([u8; LABEL_BYTES]);
+static LABEL_BLOB: AlignedLabels = AlignedLabels(*include_bytes!("../assets/land_labels.bin"));
+
+/// Descriptors for those four images, filled when the landscape page is built
+/// and pointed at by the image objects for as long as the page lives.
+static mut LABEL_DSC: [present::LvImageDsc; 4] = [present::LvImageDsc::empty(); 4];
+
+/// Fills `LABEL_DSC` from the blob; returns the base pointer and the image
+/// sizes.
+unsafe fn label_descs() -> (*mut present::LvImageDsc, [(i32, i32); 4]) {
+    let data = &LABEL_BLOB.0;
+    let mut at = 0usize;
+    let mut sizes = [(0i32, 0i32); 4];
+    let base = core::ptr::addr_of_mut!(LABEL_DSC) as *mut present::LvImageDsc;
+    for i in 0..4 {
+        let w = u16::from_le_bytes([data[at], data[at + 1]]) as u32;
+        let h = u16::from_le_bytes([data[at + 2], data[at + 3]]) as u32;
+        let pixels = unsafe { data.as_ptr().add(at + 8) };
+        unsafe { *base.add(i) = present::LvImageDsc::argb(pixels, w, h) };
+        sizes[i] = (w as i32, h as i32);
+        at += 8 + (w * h * 4) as usize;
+    }
+    (base, sizes)
+}
+
+/// The picture object, sized and placed for the active orientation, with the
+/// page's swipe handlers and the presentation path attached.
+unsafe fn game_picture(content: *mut c_void, landscape: bool) -> *mut c_void {
+    let image = bp::lvx_image_create(content);
+    if image.is_null() {
+        return image;
+    }
+    let (w, h, y) = if landscape {
+        (
+            present::LANDSCAPE_W,
+            present::LANDSCAPE_H,
+            PICTURE_Y_LANDSCAPE,
+        )
+    } else {
+        (
+            present::PORTRAIT_W,
+            present::PORTRAIT_H,
+            PICTURE_Y_PORTRAIT,
+        )
+    };
+    unsafe {
+        bp::lvx_object_set_size(image, w, h);
+        bp::lvx_image_set_src(image, present::tiny_source());
+        bp::lvx_image_set_scale(image, 256, 256);
+        bp::lvx_object_align(image, bp::ALIGN_TOP_MID, 0, y);
+        // The picture itself is the most likely press target on the device,
+        // and a non-clickable child does not reliably fall through to the
+        // content here. Give it the swipe handlers too: the layer below covers
+        // the margins, the image covers the area a thumb naturally swipes on.
+        bp::lvx_object_add_flag(image, FLAG_CLICKABLE);
+        bp::lvx_object_clear_flag(image, FLAG_SCROLLABLE);
+        bp::lvx_event_add(image, gesture_down, EV_PRESSED, null_mut());
+        bp::lvx_event_add(image, gesture_move, EV_PRESSING, null_mut());
+        bp::lvx_event_add(image, gesture_up, EV_RELEASED, null_mut());
+        bp::lvx_event_add(image, gesture_lost, EV_PRESS_LOST, null_mut());
+        present::attach(image, landscape);
+    }
+    image
+}
+
+/// A transparent clickable layer that owns every press the controls do not.
+unsafe fn page_gesture_layer(content: *mut c_void, height: i32) {
+    let swipe = unsafe { container(content, 0, 0, W, height, None, 0) };
+    if swipe.is_null() {
+        return;
+    }
+    unsafe {
+        bp::lvx_object_add_flag(swipe, FLAG_CLICKABLE);
+        bp::lvx_object_clear_flag(swipe, FLAG_SCROLLABLE);
+        bp::lvx_event_add(swipe, gesture_down, EV_PRESSED, null_mut());
+        bp::lvx_event_add(swipe, gesture_move, EV_PRESSING, null_mut());
+        bp::lvx_event_add(swipe, gesture_up, EV_RELEASED, null_mut());
+        bp::lvx_event_add(swipe, gesture_lost, EV_PRESS_LOST, null_mut());
+    }
+}
+
+/// The transparent d-pad surface over the whole cross box: the arrows below it
+/// stay pure paint, and a drag that starts anywhere in the box is resolved by
+/// `arrow_at`.
+unsafe fn stick_surface(parent: *mut c_void, x: i32, y: i32, w: i32, h: i32) {
+    let dpad = unsafe { container(parent, x, y, w, h, None, 0) };
+    if dpad.is_null() {
+        return;
+    }
+    unsafe {
+        bp::lvx_object_add_flag(dpad, FLAG_CLICKABLE);
+        bp::lvx_object_clear_flag(dpad, FLAG_SCROLLABLE);
+        bp::lvx_event_add(dpad, stick_press, EV_PRESSED, null_mut());
+        bp::lvx_event_add(dpad, stick_move, EV_PRESSING, null_mut());
+        bp::lvx_event_add(dpad, stick_lift, EV_RELEASED, null_mut());
+        bp::lvx_event_add(dpad, stick_lift, EV_PRESS_LOST, null_mut());
+    }
+}
+
+unsafe fn build_game(c: *const ContextV1, content: *mut c_void) {
+    let landscape = unsafe { store::landscape(c) };
+    let hide_gui = unsafe { store::hide_gui(c) };
+    LANDSCAPE_UI.store(landscape as u8, Ordering::Release);
+    GUI_HIDDEN.store(hide_gui as u8, Ordering::Release);
+    // Applied here because this is the only place that knows both halves:
+    // the stored switch and the orientation this page is being built in. The
+    // gate is landscape-only; portrait already publishes every frame.
+    crate::set_keep_speed(unsafe { store::keep_speed(c) }, landscape);
     unsafe {
         bp::lvx_object_set_local_style_u32(content, PROP_BG_COLOR, 0x000000, 0);
         bp::lvx_object_set_local_style_u32(content, PROP_BG_OPA, 255, 0);
@@ -2429,70 +3019,146 @@ unsafe fn build_game(content: *mut c_void) {
         BACK_SERVED.store(0, Ordering::Release);
         BACK_SERVED_MS.store(0, Ordering::Release);
 
-        // The page runs its own swipe instead of the firmware's: the whole
-        // strip above the pad is the region — picture plus the 40 px margins
-        // beside it.
-        unsafe {
-            bp::lvx_object_add_flag(content, FLAG_CLICKABLE);
-            bp::lvx_event_add(content, gesture_down, EV_PRESSED, null_mut());
-            bp::lvx_event_add(content, gesture_move, EV_PRESSING, null_mut());
-            bp::lvx_event_add(content, gesture_up, EV_RELEASED, null_mut());
-            bp::lvx_event_add(content, gesture_lost, EV_PRESS_LOST, null_mut());
-        }
+        // The page runs its own swipe instead of the firmware's.
+        bp::lvx_object_add_flag(content, FLAG_CLICKABLE);
+        bp::lvx_event_add(content, gesture_down, EV_PRESSED, null_mut());
+        bp::lvx_event_add(content, gesture_move, EV_PRESSING, null_mut());
+        bp::lvx_event_add(content, gesture_up, EV_RELEASED, null_mut());
+        bp::lvx_event_add(content, gesture_lost, EV_PRESS_LOST, null_mut());
 
         // ---- picture -------------------------------------------------------
-        // Six pixels below the top edge: flush looked like the panel cropped
-        // the first scanline, and the corners are rounded.
-        let image = bp::lvx_image_create(content);
+        let image = unsafe { game_picture(content, landscape) };
         if image.is_null() {
             return;
         }
-        unsafe {
-            bp::lvx_object_set_size(
-                image,
-                crate::nes_frame::NES_WIDTH as i32,
-                crate::nes_frame::NES_HEIGHT as i32,
+
+        if landscape {
+            // The controls float over the picture; the swipe layer sits
+            // between them, so a press on a button never becomes a gesture.
+            unsafe { page_gesture_layer(content, PANEL_H) };
+
+            // Arrows are laid out from the same table the hit test reads, in
+            // the held frame, and land in the panel rotated into place.
+            for arrow in LAND_ARROWS.iter() {
+                let (x, y, w, h) = land_rect(arrow.x, arrow.y, arrow.w, arrow.h);
+                unsafe {
+                    pad_button(
+                        content,
+                        arrow.key,
+                        x,
+                        y,
+                        w,
+                        h,
+                        0,
+                        arrow.label,
+                        true,
+                        true,
+                        LAND_BUTTON_COLOR,
+                    )
+                };
+            }
+            // The transparent surface covers the box *plus* the hit slack:
+            // a press in the ring must reach `stick_press`, not the page
+            // gesture layer underneath.
+            let (dx, dy, dw, dh) = land_rect(
+                LAND_DPAD_U0 - LAND_HIT_PAD,
+                LAND_DPAD_V0 - LAND_HIT_PAD,
+                LAND_DPAD_U1 - LAND_DPAD_U0 + LAND_HIT_PAD * 2,
+                LAND_DPAD_V1 - LAND_DPAD_V0 + LAND_HIT_PAD * 2,
             );
-            bp::lvx_image_set_src(image, present::tiny_source());
-            bp::lvx_image_set_scale(image, 256, 256);
-            bp::lvx_object_align(image, bp::ALIGN_TOP_MID, 0, PICTURE_Y);
-            // The picture itself is the most likely press target on the
-            // device, and a non-clickable child does not reliably fall
-            // through to the content here. Give it the swipe handlers too:
-            // the layer below covers the margins, the image covers the area
-            // a thumb naturally swipes on.
-            bp::lvx_object_add_flag(image, FLAG_CLICKABLE);
-            bp::lvx_object_clear_flag(image, FLAG_SCROLLABLE);
-            bp::lvx_event_add(image, gesture_down, EV_PRESSED, null_mut());
-            bp::lvx_event_add(image, gesture_move, EV_PRESSING, null_mut());
-            bp::lvx_event_add(image, gesture_up, EV_RELEASED, null_mut());
-            bp::lvx_event_add(image, gesture_lost, EV_PRESS_LOST, null_mut());
-            present::attach(image);
+            unsafe { stick_surface(content, dx, dy, dw, dh) };
+
+            // Baked, already-turned labels: the stock text cannot be rotated.
+            let (base, sizes) = unsafe { label_descs() };
+            let dsc = |i: usize| -> *const c_void {
+                unsafe { base.add(i) as *const c_void }
+            };
+            // Design: A/B are 80x80 at the panel's bottom edge (the held
+            // frame's right edge), select/start 144x26 bars at its left edge
+            // (the held frame's bottom).
+            let (x, y, w, h) = land_rect(400, 72, 80, 80);
+            unsafe {
+                pad_button_image(
+                    content,
+                    game::KEY_A,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    dsc(0),
+                    sizes[0].0,
+                    sizes[0].1,
+                    LAND_BUTTON_COLOR,
+                )
+            };
+            let (x, y, w, h) = land_rect(400, 198, 80, 80);
+            unsafe {
+                pad_button_image(
+                    content,
+                    game::KEY_B,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    dsc(1),
+                    sizes[1].0,
+                    sizes[1].1,
+                    LAND_BUTTON_COLOR,
+                )
+            };
+            let (x, y, w, h) = land_rect(85, 308, 144, 26);
+            unsafe {
+                pad_button_image(
+                    content,
+                    game::KEY_SELECT,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    dsc(2),
+                    sizes[2].0,
+                    sizes[2].1,
+                    LAND_BUTTON_COLOR,
+                )
+            };
+            let (x, y, w, h) = land_rect(251, 308, 144, 26);
+            unsafe {
+                pad_button_image(
+                    content,
+                    game::KEY_START,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    dsc(3),
+                    sizes[3].0,
+                    sizes[3].1,
+                    LAND_BUTTON_COLOR,
+                )
+            };
+            return;
         }
 
-        // ---- swipe surface -------------------------------------------------
+        // ---- portrait ------------------------------------------------------
         // A transparent layer on top of the picture owns every press above the
         // pad. Relying on the image/children to let the press fall through to
         // the content was the bug: only touches that hit no child (the side
-        // margins) ever armed the gesture. This layer is the topmost object in
-        // the strip, so the start point is always seen.
-        let swipe = unsafe { container(content, 0, 0, W, PAD_Y, None, 0) };
-        if !swipe.is_null() {
-            unsafe {
-                bp::lvx_object_add_flag(swipe, FLAG_CLICKABLE);
-                bp::lvx_object_clear_flag(swipe, FLAG_SCROLLABLE);
-                bp::lvx_event_add(swipe, gesture_down, EV_PRESSED, null_mut());
-                bp::lvx_event_add(swipe, gesture_move, EV_PRESSING, null_mut());
-                bp::lvx_event_add(swipe, gesture_up, EV_RELEASED, null_mut());
-                bp::lvx_event_add(swipe, gesture_lost, EV_PRESS_LOST, null_mut());
-            }
-        }
+        // margins) ever armed the gesture.
+        unsafe { page_gesture_layer(content, PAD_Y) };
 
-        // ---- controller ----------------------------------------------------
         // Black, edge to edge, straight under the picture. It owns every touch
         // below PAD_Y and resolves the d-pad itself; A/B/select/start are
         // clickable children and keep their presses.
-        let pad = unsafe { container(content, 0, PAD_Y, W, PANEL_H - PAD_Y, Some(0x000000), 0) };
+        //
+        // Hidden GUI: the plate goes away, the keys do not. Their own plates
+        // are painted at zero alpha and the pad box draws nothing, but the box
+        // and every key still own their geometry and their handlers.
+        let pad_bg = if gui_hidden() { None } else { Some(0x000000) };
+        let pad = unsafe { container(content, 0, PAD_Y, W, PANEL_H - PAD_Y, pad_bg, 0) };
         if pad.is_null() {
             return;
         }
@@ -2508,8 +3174,8 @@ unsafe fn build_game(content: *mut c_void) {
         }
 
         // Arrows are laid out from the same table the hit test reads.
-        unsafe {
-            for arrow in PAD_ARROWS.iter() {
+        for arrow in PAD_ARROWS.iter() {
+            unsafe {
                 pad_button(
                     pad,
                     arrow.key,
@@ -2521,43 +3187,27 @@ unsafe fn build_game(content: *mut c_void) {
                     arrow.label,
                     false,
                     true,
-                );
-            }
-            // A over B, both rounded rectangles, filling the right half.
-            pad_button(pad, game::KEY_A, 230, 0, 96, 98, 26, b"A", true, false);
-            pad_button(pad, game::KEY_B, 230, 102, 96, 98, 26, b"B", true, false);
-            // Flattest row, lowercase so the 24 px face still fits 26 px.
-            pad_button(pad, game::KEY_SELECT, 20, 204, 144, 26, 13, b"select", false, false);
-            pad_button(pad, game::KEY_START, 172, 204, 144, 26, 13, b"start", false, false);
+                    C_BUTTON,
+                )
+            };
         }
-
-        // ---- d-pad surface -------------------------------------------------
-        // Same lesson as the picture: the four painted arrows were taking the
-        // press themselves (they are children of the pad), so only the hollow
-        // centre — where the pad itself is the target — could start a
-        // direction. This transparent layer sits on top of the whole cross
-        // box and owns the press; the arrows stay pure paint underneath.
-        let dpad = unsafe {
-            container(
+        unsafe {
+            // A over B, both rounded rectangles, filling the right half.
+            pad_button(pad, game::KEY_A, 230, 0, 96, 98, 26, b"A", true, false, C_BUTTON);
+            pad_button(pad, game::KEY_B, 230, 102, 96, 98, 26, b"B", true, false, C_BUTTON);
+            // Flattest row, lowercase so the 24 px face still fits 26 px.
+            pad_button(pad, game::KEY_SELECT, 20, 204, 144, 26, 13, b"select", false, false, C_BUTTON);
+            pad_button(pad, game::KEY_START, 172, 204, 144, 26, 13, b"start", false, false, C_BUTTON);
+        }
+        unsafe {
+            stick_surface(
                 pad,
                 DPAD_X0,
                 0,
                 DPAD_X1 - DPAD_X0,
                 DPAD_Y1 - DPAD_Y0,
-                None,
-                0,
             )
         };
-        if !dpad.is_null() {
-            unsafe {
-                bp::lvx_object_add_flag(dpad, FLAG_CLICKABLE);
-                bp::lvx_object_clear_flag(dpad, FLAG_SCROLLABLE);
-                bp::lvx_event_add(dpad, stick_press, EV_PRESSED, null_mut());
-                bp::lvx_event_add(dpad, stick_move, EV_PRESSING, null_mut());
-                bp::lvx_event_add(dpad, stick_lift, EV_RELEASED, null_mut());
-                bp::lvx_event_add(dpad, stick_lift, EV_PRESS_LOST, null_mut());
-            }
-        }
     }
 }
 

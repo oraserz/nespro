@@ -166,13 +166,14 @@ void qnes_reset(qnes_emu *emu)
     }
 }
 
-int qnes_run_frame(qnes_emu *emu, int joypad)
+int qnes_run_frame(qnes_emu *emu, int joypad, int render)
 {
     Nes_Emu *core = impl(emu);
     if (!core || !core->cart()) {
         return -1;
     }
-    const char *err = core->emulate_frame(joypad, 0);
+    const char *err = render ? core->emulate_frame(joypad, 0)
+                             : core->emulate_skip_frame(joypad, 0);
     if (err) {
         qnes_rt::log_message(err);
         return -2;
@@ -185,11 +186,24 @@ unsigned qnes_image_height(void) { return (unsigned)Nes_Emu::image_height; }
 
 const unsigned char *qnes_frame_pixels(const qnes_emu *emu)
 {
-    const Nes_Emu *core = impl(emu);
-    if (!core) {
+    if (!impl(emu)) {
         return nullptr;
     }
-    return reinterpret_cast<const unsigned char *>(core->frame().pixels);
+    /* `Nes_Emu::frame().pixels` is `host_pixels + frame_t::left`, and
+     * emulate_skip_frame clears host_pixels for the duration of the frame.
+     * Reading the field right after a render-less frame therefore yields the
+     * left border of a null buffer, not the picture. Report the module's own
+     * render buffer instead: it stays valid across skipped frames, so callers
+     * may look at it at any time.
+     *
+     * The origin is NOT the allocation base. `Nes_Emu::set_pixels` stores
+     * `host_pixels = base + pitch` (the first stride is scratch), then
+     * `emulate_frame` adds `frame_t::top * pitch` and finally `frame_t::left`.
+     * With `top == 0` the picture starts at `base + pitch + left`, i.e. one
+     * whole row below the base. Pointing at `base + left` shifts the picture
+     * up by a row and shows the scratch line along the top edge — the bad
+     * line the portrait page had from 0.9.6 on. */
+    return emu->pixels + emu->pitch + Nes_Emu::frame_t::left;
 }
 
 long qnes_frame_pitch(const qnes_emu *emu)

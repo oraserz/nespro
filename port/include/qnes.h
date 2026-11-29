@@ -61,8 +61,10 @@ void qnes_reset(qnes_emu *emu);
 
 /* Runs exactly one video frame. `joypad` uses the NES bit order (A=1,
  * B=2, Select=4, Start=8, Up=16, Down=32, Left=64, Right=128); pass 0 for
- * "nothing pressed". Returns 0 on success. */
-int qnes_run_frame(qnes_emu *emu, int joypad);
+ * "nothing pressed". A zero `render` advances CPU/PPU/APU and input but skips
+ * host pixel drawing, for catch-up frames that will never be displayed.
+ * Returns 0 on success. */
+int qnes_run_frame(qnes_emu *emu, int joypad, int render);
 
 /* Frame geometry, fixed by QuickNES: 256x240 NES pixels inside a 272-wide
  * render buffer that carries an 8-pixel border on each side. */

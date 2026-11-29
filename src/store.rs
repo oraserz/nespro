@@ -1232,6 +1232,43 @@ pub unsafe fn delete_slot(
     }
 }
 
+/// Removes one ROM from `roms/` and from the list the library reads.
+///
+/// The file is the authority, so the list is rewritten from what still
+/// resolves (`prune_index`) and the table is rebuilt (`scan_roms`). Without the
+/// rewrite the deleted name would linger in `roms/index.txt` and only vanish
+/// from the table until the next scan; with it the next launch, the sync tool
+/// and the library all agree on the same set.
+///
+/// `saves/<game>/` is deliberately kept. Deleting a ROM is "this file is
+/// taking up space", not "forget this game": copying the same file back should
+/// find its saves, and QuickNES's per-game signature still guards against a
+/// save that belongs to a different dump.
+///
+/// The caller must not hold a `Rom` borrow across this call — `scan_roms`
+/// overwrites the table.
+pub unsafe fn delete_rom(c: *const ContextV1, name: &[u8]) -> Result<(), &'static str> {
+    let fs = unsafe { fs(c) }.ok_or("存储不可用")?;
+    if name.is_empty() || name.len() > 63 {
+        return Err("文件名不对");
+    }
+    let mut file = CPath::<96>::new();
+    file.push_str(DIR_ROMS).push(b"/").push(name);
+    if unsafe { (fs.remove)(c, file.ptr()) } != 0 {
+        return Err("删除失败");
+    }
+    // `last_rom` must not keep naming a file that is no longer there, or the
+    // home screen's "continue" would read as broken instead of empty.
+    let mut last = [0u8; 64];
+    let last_len = unsafe { last_rom(c, &mut last) };
+    if last[..last_len] == name[..] {
+        unsafe { set_last_rom(c, b"") };
+    }
+    unsafe { prune_index(c) };
+    unsafe { scan_roms(c) };
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Config (KV service, not a file of our own)
 // ---------------------------------------------------------------------------
@@ -1239,6 +1276,9 @@ pub unsafe fn delete_slot(
 const KEY_LAST_ROM: &str = "last_rom";
 const KEY_LATCH: &str = "latch";
 const KEY_SAVE_ON_EXIT: &str = "save_on_exit";
+const KEY_LANDSCAPE: &str = "landscape";
+const KEY_KEEP_SPEED: &str = "keep_speed";
+const KEY_HIDE_GUI: &str = "hide_gui";
 
 fn kv_key(text: &str) -> [u8; 16] {
     let mut key = [0u8; 16];
@@ -1323,6 +1363,87 @@ pub unsafe fn set_save_on_exit(c: *const ContextV1, on: bool) {
         return;
     };
     let key = kv_key(KEY_SAVE_ON_EXIT);
+    unsafe { (kv.set_bool)(c, key.as_ptr() as *const c_char, on as i32) };
+}
+
+/// Landscape picture: the frame turned a quarter turn and scaled up, controls
+/// overlaid. Experimental (and slower), so it starts off.
+pub unsafe fn landscape(c: *const ContextV1) -> bool {
+    let Some(ctx) = (unsafe { (c as *const CanopusContext).as_ref() }) else {
+        return false;
+    };
+    let Some(kv) = (unsafe { ctx.kv.as_ref() }) else {
+        return false;
+    };
+    let key = kv_key(KEY_LANDSCAPE);
+    unsafe { (kv.get_bool)(c, key.as_ptr() as *const c_char, 0) != 0 }
+}
+
+pub unsafe fn set_landscape(c: *const ContextV1, on: bool) {
+    let Some(ctx) = (unsafe { (c as *const CanopusContext).as_ref() }) else {
+        return;
+    };
+    let Some(kv) = (unsafe { ctx.kv.as_ref() }) else {
+        return;
+    };
+    let key = kv_key(KEY_LANDSCAPE);
+    unsafe { (kv.set_bool)(c, key.as_ptr() as *const c_char, on as i32) };
+}
+
+/// Keep the NES at its own 60.10 fps when the display cannot show every frame.
+///
+/// Experimental, like the rest of that section: it changes how the game feels
+/// (the picture repeats frames instead of the game slowing down), so it starts
+/// **off** and is opt-in. Off is exactly 0.9.5: the display rate is the game
+/// rate. The scheduler defaults in `frame_flow` stay "on" because they are the
+/// neutral baseline the unit tests exercise; the product default lives here and
+/// `build_game` applies it before the pump starts.
+pub unsafe fn keep_speed(c: *const ContextV1) -> bool {
+    let Some(ctx) = (unsafe { (c as *const CanopusContext).as_ref() }) else {
+        return false;
+    };
+    let Some(kv) = (unsafe { ctx.kv.as_ref() }) else {
+        return false;
+    };
+    let key = kv_key(KEY_KEEP_SPEED);
+    unsafe { (kv.get_bool)(c, key.as_ptr() as *const c_char, 0) != 0 }
+}
+
+pub unsafe fn set_keep_speed(c: *const ContextV1, on: bool) {
+    let Some(ctx) = (unsafe { (c as *const CanopusContext).as_ref() }) else {
+        return;
+    };
+    let Some(kv) = (unsafe { ctx.kv.as_ref() }) else {
+        return;
+    };
+    let key = kv_key(KEY_KEEP_SPEED);
+    unsafe { (kv.set_bool)(c, key.as_ptr() as *const c_char, on as i32) };
+}
+
+/// Hide the on-screen controller so only the picture is left.
+///
+/// Off by default: the keys are the only way to play. A player who turns them
+/// off still navigates with the page's own right swipe, which reaches the
+/// tools screen and from there the library.
+pub unsafe fn hide_gui(c: *const ContextV1) -> bool {
+    let Some(ctx) = (unsafe { (c as *const CanopusContext).as_ref() }) else {
+        return false;
+    };
+    let Some(kv) = (unsafe { ctx.kv.as_ref() }) else {
+        return false;
+    };
+    let key = kv_key(KEY_HIDE_GUI);
+    unsafe { (kv.get_bool)(c, key.as_ptr() as *const c_char, 0) != 0 }
+}
+
+pub unsafe fn set_hide_gui(c: *const ContextV1, on: bool) {
+    let Some(ctx) = (unsafe { (c as *const CanopusContext).as_ref() }) else {
+        return;
+    };
+    let Some(kv) = (unsafe { ctx.kv.as_ref() }) else {
+        return;
+    };
+    let key = kv_key(KEY_HIDE_GUI);
     unsafe { (kv.set_bool)(c, key.as_ptr() as *const c_char, on as i32) };
 }
 
